@@ -1,10 +1,7 @@
 library;
 
-import 'dart:convert';
-import 'dart:io';
-
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../models/order_item.dart';
 import 'bill_printer.dart';
@@ -19,9 +16,7 @@ class PrinterResult {
 }
 
 class PrinterService {
-  /// IP ANDROID PRINT SERVER
-  static const String _serverIp = "192.168.100.188";
-  static const int _serverPort = 8080;
+  static final _supabase = Supabase.instance.client;
 
   /// ===============================
   /// PRINT TEMP BILL
@@ -34,24 +29,18 @@ class PrinterService {
     required int orderCount,
     bool isReprint = false,
   }) async {
-    /// WEB -> gửi request sang Android
+    /// WEB -> gửi job vào Supabase
     if (kIsWeb) {
-      final url = Uri.parse("http://$_serverIp:$_serverPort/print");
+      await _supabase.from('print_jobs').insert({
+        "type": "temp",
+        "table_name": tableName,
+        "staff_name": staffName,
+        "order_count": orderCount,
+        "total": total,
+        "items": items.map((e) => e.toJson()).toList(),
+      });
 
-      await http.post(
-        url,
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          "type": "temp",
-          "tableName": tableName,
-          "staffName": staffName,
-          "orderCount": orderCount,
-          "total": total,
-          "items": items.map((e) => e.toJson()).toList(),
-        }),
-      );
-
-      return PrinterResult(PrinterStatus.connected, "Đã gửi lệnh in bill tạm");
+      return PrinterResult(PrinterStatus.connected, "Đã gửi job in tạm");
     }
 
     /// ANDROID IN LOCAL
@@ -77,23 +66,17 @@ class PrinterService {
     required int total,
     bool isReprint = false,
   }) async {
-    /// WEB -> gửi request sang Android
+    /// WEB -> gửi job vào Supabase
     if (kIsWeb) {
-      final url = Uri.parse("http://$_serverIp:$_serverPort/print");
+      await _supabase.from('print_jobs').insert({
+        "type": "final",
+        "table_name": tableName,
+        "staff_name": staffName,
+        "total": total,
+        "items": items.map((e) => e.toJson()).toList(),
+      });
 
-      await http.post(
-        url,
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          "type": "final",
-          "tableName": tableName,
-          "staffName": staffName,
-          "total": total,
-          "items": items.map((e) => e.toJson()).toList(),
-        }),
-      );
-
-      return PrinterResult(PrinterStatus.connected, "Đã gửi lệnh in bill");
+      return PrinterResult(PrinterStatus.connected, "Đã gửi job in");
     }
 
     /// ANDROID IN LOCAL
@@ -109,64 +92,44 @@ class PrinterService {
   }
 
   /// ===============================
-  /// ANDROID PRINT SERVER
+  /// ANDROID LISTEN REALTIME
   /// ===============================
-  static Future<void> startPrintServer() async {
+  static void startRealtimePrinter() {
     if (kIsWeb) return;
 
-    final server = await HttpServer.bind(InternetAddress.anyIPv4, _serverPort);
+    _supabase
+        .channel('print_jobs')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.insert,
+          schema: 'public',
+          table: 'print_jobs',
+          callback: (payload) async {
+            final data = payload.newRecord;
 
-    print("PRINT SERVER RUNNING");
-    print("PORT: $_serverPort");
+            final items = (data['items'] as List)
+                .map((e) => OrderItem.fromJson(e))
+                .toList();
 
-    await for (HttpRequest request in server) {
-      if (request.method == "POST" && request.uri.path == "/print") {
-        try {
-          final content = await utf8.decoder.bind(request).join();
-          final data = jsonDecode(content);
+            if (data['type'] == "temp") {
+              await BillPrinter.printTemp(
+                tableName: data['table_name'],
+                staffName: data['staff_name'],
+                items: items,
+                total: data['total'],
+                orderCount: data['order_count'] ?? 1,
+              );
+            } else {
+              await BillPrinter.printFinal(
+                tableName: data['table_name'],
+                staffName: data['staff_name'],
+                items: items,
+                total: data['total'],
+              );
+            }
+          },
+        )
+        .subscribe();
 
-          final List<OrderItem> items = (data["items"] as List)
-              .map((e) => OrderItem.fromJson(e))
-              .toList();
-
-          final type = data["type"];
-
-          if (type == "temp") {
-            await BillPrinter.printTemp(
-              tableName: data["tableName"],
-              staffName: data["staffName"],
-              items: items,
-              total: data["total"],
-              orderCount: data["orderCount"] ?? 1,
-            );
-          } else {
-            await BillPrinter.printFinal(
-              tableName: data["tableName"],
-              staffName: data["staffName"],
-              items: items,
-              total: data["total"],
-            );
-          }
-
-          request.response.headers.add("Access-Control-Allow-Origin", "*");
-
-          request.response
-            ..statusCode = 200
-            ..write("printed")
-            ..close();
-        } catch (e) {
-          print("PRINT ERROR: $e");
-
-          request.response
-            ..statusCode = 500
-            ..write("error")
-            ..close();
-        }
-      } else {
-        request.response
-          ..statusCode = 404
-          ..close();
-      }
-    }
+    print("REALTIME PRINTER STARTED");
   }
 }
